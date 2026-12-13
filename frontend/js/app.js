@@ -310,7 +310,7 @@ function initAhoyAutoSplit() {
   anchor.insertAdjacentHTML("afterend", `
     <section id="ahoyAutoSplit">
       <h3>AHOY'S AUTO SPLIT</h3>
-      <p>Potong audio panjang menjadi beberapa part. Kedua mode menerapkan Fade In dan Fade Out otomatis; Split + Convert juga menerapkan pengaturan format converter.</p>
+      <p>Tentukan sendiri jumlah part. Audio dibagi merata, durasi setiap part maksimal 6 menit, dan seluruh sisa audio tetap disertakan. Split + Convert menerapkan pengaturan converter.</p>
       <div class="as-row"><label for="ahoySplitMode">Mode</label><select id="ahoySplitMode"><option value="split-convert" selected>Split + Convert</option><option value="split-only">Split Only</option></select>
         <label for="ahoySplitBaseName">Nama hasil</label><input id="ahoySplitBaseName" type="text" maxlength="80" placeholder="Otomatis dari nama file" style="min-width:210px;border:1px solid rgba(218,183,112,.4);border-radius:9px;padding:10px 13px;background:#171717;color:#f0d69b">
         <label for="ahoySplitFade">Fade In/Out</label><select id="ahoySplitFade"><option value="1">1 detik</option><option value="2">2 detik</option><option value="3" selected>3 detik</option><option value="5">5 detik</option><option value="8">8 detik</option></select></div>
@@ -318,15 +318,9 @@ function initAhoyAutoSplit() {
       <div class="as-row">
         <button type="button" id="ahoySplitBrowse">Pilih Audio</button>
         <span class="as-file" id="ahoySplitFileName">Belum ada file dipilih</span>
-        <label for="ahoySplitMinutes">Durasi setiap part</label>
-        <select id="ahoySplitMinutes">
-          <option value="6" selected>6 menit</option>
-          <option value="5">5 menit</option>
-          <option value="4">4 menit</option>
-          <option value="3">3 menit</option>
-          <option value="2">2 menit</option>
-          <option value="1">1 menit</option>
-        </select>
+        <label for="ahoySplitPartCount">Jumlah part</label>
+        <input id="ahoySplitPartCount" type="number" min="1" max="200" step="1" value="1" inputmode="numeric" style="width:100px;border:1px solid rgba(218,183,112,.4);border-radius:9px;padding:10px 13px;background:#171717;color:#f0d69b">
+        <span id="ahoySplitPartHint" class="as-file">Maksimal 6 menit per part</span>
         <button type="button" id="ahoySplitStart">AUTO SPLIT</button>
         <button type="button" id="ahoySplitZip" disabled>DOWNLOAD ZIP</button>
       </div>
@@ -347,6 +341,23 @@ function initAhoyAutoSplit() {
     $("ahoySplitParts").innerHTML = "";
     $("ahoySplitZip").disabled = true;
     $("ahoySplitStatus").textContent = "";
+    $("ahoySplitPartCount").value = "1";
+    $("ahoySplitPartCount").min = "1";
+    $("ahoySplitPartHint").textContent = "Maksimal 6 menit per part";
+    if (splitFile) {
+      const objectUrl = URL.createObjectURL(splitFile);
+      const probe = new Audio();
+      probe.preload = "metadata";
+      probe.onloadedmetadata = () => {
+        const minParts = Math.max(1, Math.ceil(probe.duration / 360));
+        $("ahoySplitPartCount").min = String(minParts);
+        $("ahoySplitPartCount").value = String(minParts);
+        $("ahoySplitPartHint").textContent = `Minimal ${minParts} part · Maksimal 6 menit per part`;
+        URL.revokeObjectURL(objectUrl);
+      };
+      probe.onerror = () => URL.revokeObjectURL(objectUrl);
+      probe.src = objectUrl;
+    }
   };
 
   $("ahoySplitStart").onclick = async () => {
@@ -372,13 +383,17 @@ function initAhoyAutoSplit() {
         preservePitch: Boolean($("preservePitch")?.checked),
         gain: $("gain")?.value || "0",
         pitch: $("pitch")?.value || "0",
-        partMinutes: $("ahoySplitMinutes").value,
+        partCount: Number($("ahoySplitPartCount").value),
         splitOnly: $("ahoySplitMode").value === "split-only",
         baseName: $("ahoySplitBaseName").value.trim(),
         fadeSeconds: Number($("ahoySplitFade").value || 3),
         sourceFormat: (splitFile.name.split(".").pop() || "mp3").toLowerCase()
       }));
       const token = localStorage.getItem("ahoyToken");
+      const requestedParts = Number($("ahoySplitPartCount").value);
+      if (!Number.isInteger(requestedParts) || requestedParts < 1 || requestedParts > 200) {
+        throw new Error("Jumlah part harus berupa angka bulat antara 1 sampai 200.");
+      }
       const response = await fetch(API + "/api/split", {
         method: "POST",
         headers: token ? { Authorization: "Bearer " + token } : {},
@@ -387,7 +402,7 @@ function initAhoyAutoSplit() {
       const data = await response.json();
       if (!response.ok) throw new Error(data.error || "Auto Split failed");
       splitResults = data.files || [];
-      $("ahoySplitStatus").textContent = `Selesai · ${data.partCount} part · Fade In/Out ${data.appliedEffects?.fadeIn || 0}s · ${(data.duration / 60).toFixed(2)} menit total`;
+      $("ahoySplitStatus").textContent = `Selesai · ${data.partCount} part · Rata-rata ${(data.averagePartSeconds || 0).toFixed(2)} detik/part · Fade In/Out ${data.appliedEffects?.fadeIn || 0}s · ${(data.duration / 60).toFixed(2)} menit total`;
       $("ahoySplitParts").innerHTML = "";
       splitResults.forEach(file => {
         const item = document.createElement("div");
