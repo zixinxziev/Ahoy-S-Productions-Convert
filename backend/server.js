@@ -728,9 +728,12 @@ function ffmpegExportSegment(input, output, start, duration, options) {
       ])
       .output(output);
 
-    // Split at decoded-sample level instead of relying on container packet
-    // timestamps. Reset PTS immediately so each exported part starts at t=0.
+    // Normalize the input stream timeline BEFORE atrim. Some files (notably
+    // MP3/AAC remuxes) have a positive audio start_time; trimming at t=0 before
+    // removing that offset silently drops the leading audio. Then trim by
+    // decoded-sample timeline and reset timestamps for the exported segment.
     const filters = [
+      "asetpts=PTS-STARTPTS",
       `atrim=start=${Math.max(0, start).toFixed(6)}:duration=${duration.toFixed(6)}`,
       "asetpts=N/SR/TB"
     ];
