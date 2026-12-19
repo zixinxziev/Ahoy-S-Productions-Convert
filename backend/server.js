@@ -733,7 +733,14 @@ function ffmpegExportSegment(input, output, start, duration, options) {
     // removing that offset silently drops the leading audio. Then trim by
     // decoded-sample timeline and reset timestamps for the exported segment.
     const filters = [
+      // First remove any non-zero stream start offset. Then reconcile timestamp
+      // gaps by inserting the missing samples before cutting. Without async=1,
+      // atrim counts wall-clock timestamps while the decoder may have fewer
+      // audio samples (for example 105.5s of samples in a 114.8s timeline),
+      // which silently shortens the exported part by the size of those gaps.
       "asetpts=PTS-STARTPTS",
+      "aresample=async=1:first_pts=0",
+      "asetpts=N/SR/TB",
       `atrim=start=${Math.max(0, start).toFixed(6)}:duration=${duration.toFixed(6)}`,
       "asetpts=N/SR/TB"
     ];
