@@ -739,7 +739,7 @@ function ffmpegExportSegment(input, output, start, duration, options) {
       // audio samples (for example 105.5s of samples in a 114.8s timeline),
       // which silently shortens the exported part by the size of those gaps.
       "asetpts=PTS-STARTPTS",
-      "aresample=async=1:first_pts=0",
+      "aresample=async=1000:min_hard_comp=0.100:first_pts=0",
       "asetpts=N/SR/TB",
       `atrim=start=${Math.max(0, start).toFixed(6)}:duration=${duration.toFixed(6)}`,
       "asetpts=N/SR/TB"
