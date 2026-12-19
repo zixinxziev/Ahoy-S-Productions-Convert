@@ -529,6 +529,63 @@ app.get("/api/member/my-usage", auth, requiredAuth, async (req, res) => {
 // FFMPEG CONVERSION
 // ===============================
 
+// Shared speed / pitch / gain chain used by BOTH the main converter and Auto Split.
+// IMPORTANT: asetrate re-labels the sample rate of whatever audio reaches it. The
+// audio must therefore already be at `sampleRate` (see the aresample that callers
+// put in front of this chain). Without that, a 44.1 kHz file exported at 48 kHz is
+// treated as 48 kHz and comes out 8.1% too short and too high in pitch.
+function buildEffectFilters(options, sampleRate) {
+  const originalMode = Boolean(options.robloxMode);
+  const speed = originalMode
+    ? 1 / Math.max(0.05, Number(options.targetSpeed) || 1)
+    : Math.max(0.5, Math.min(3, Number(options.manualSpeed) || 1));
+  const pitch = originalMode
+    ? Math.max(-12, Math.min(12, Number(options.pitch) || 0))
+    : 0;
+  const pitchRatio = Math.pow(2, pitch / 12);
+  const filters = [];
+
+  // Manual mode intentionally couples tempo and pitch: Roblox later applies
+  // the reciprocal PlaybackSpeed, cancelling both changes together.
+  if (!originalMode) {
+    filters.push(
+      `asetrate=${Math.round(sampleRate * speed)}`,
+      `aresample=${sampleRate}`
+    );
+  } else if (options.preservePitch) {
+    if (pitch !== 0) {
+      filters.push(
+        `asetrate=${Math.round(sampleRate * pitchRatio)}`,
+        `aresample=${sampleRate}`,
+        `atempo=${1 / pitchRatio}`
+      );
+    }
+    let remainingSpeed = speed;
+    while (remainingSpeed > 2) {
+      filters.push("atempo=2");
+      remainingSpeed /= 2;
+    }
+    while (remainingSpeed < 0.5) {
+      filters.push("atempo=0.5");
+      remainingSpeed /= 0.5;
+    }
+    filters.push(`atempo=${remainingSpeed}`);
+  } else {
+    const combinedRate = speed * pitchRatio;
+    filters.push(
+      `asetrate=${Math.round(sampleRate * combinedRate)}`,
+      `aresample=${sampleRate}`
+    );
+  }
+
+  // output duration = input duration / durationFactor
+  const durationFactor = (originalMode && !options.preservePitch)
+    ? speed * pitchRatio
+    : speed;
+
+  return { filters, durationFactor: Math.max(0.05, durationFactor) };
+}
+
 function ffmpegConvert(input, output, options) {
   return new Promise((resolve, reject) => {
     const sampleRate = Math.max(
@@ -539,56 +596,11 @@ function ffmpegConvert(input, output, options) {
     const cmd = ffmpeg(input).output(output)
       .audioFrequency(sampleRate);
 
-    const filters = [];
-
-    const originalMode = Boolean(options.robloxMode);
-    const speed = originalMode
-      ? 1 / Math.max(0.05, Number(options.targetSpeed) || 1)
-      : Math.max(0.5, Math.min(3, Number(options.manualSpeed) || 1));
-
-    const pitch = originalMode
-      ? Math.max(-12, Math.min(12, Number(options.pitch) || 0))
-      : 0;
-    const pitchRatio = Math.pow(2, pitch / 12);
-
-    // Manual mode intentionally couples tempo and pitch: Roblox later applies
-    // the reciprocal PlaybackSpeed, cancelling both changes together.
-    if (!originalMode) {
-      filters.push(
-        `asetrate=${Math.round(sampleRate * speed)}`,
-        `aresample=${sampleRate}`
-      );
-    } else if (options.preservePitch) {
-      if (pitch !== 0) {
-        filters.push(
-          `asetrate=${Math.round(sampleRate * pitchRatio)}`,
-          `aresample=${sampleRate}`,
-          `atempo=${1 / pitchRatio}`
-        );
-      }
-
-      let remainingSpeed = speed;
-
-      while (remainingSpeed > 2) {
-        filters.push("atempo=2");
-        remainingSpeed /= 2;
-      }
-
-      while (remainingSpeed < 0.5) {
-        filters.push("atempo=0.5");
-        remainingSpeed /= 0.5;
-      }
-
-      filters.push(`atempo=${remainingSpeed}`);
-
-    } else {
-      const combinedRate = speed * pitchRatio;
-
-      filters.push(
-        `asetrate=${Math.round(sampleRate * combinedRate)}`,
-        `aresample=${sampleRate}`
-      );
-    }
+    // Bring the audio to the target sample rate FIRST, then apply the effects.
+    const filters = [
+      `aresample=${sampleRate}`,
+      ...buildEffectFilters(options, sampleRate).filters
+    ];
 
     const gain = Number(options.gain) || 0;
 
@@ -596,9 +608,7 @@ function ffmpegConvert(input, output, options) {
       filters.push(`volume=${gain}dB`);
     }
 
-    if (filters.length) {
-      cmd.audioFilters(filters);
-    }
+    cmd.audioFilters(filters);
 
     const trimStart = Math.max(0, Number(options.trimStart) || 0);
     const trimDuration = Math.max(0, Number(options.trimDuration) || 0);
@@ -702,10 +712,92 @@ function probeAudioDuration(input) {
   });
 }
 
-function ffmpegExportSegment(input, output, start, duration, options) {
+// ---------------------------------------------------------------------------
+// AUTO SPLIT PIPELINE
+//   1. ffmpegRenderMaster : the WHOLE file is processed once (resample, speed,
+//      pitch, gain) into one lossless WAV. Nothing is cut yet.
+//   2. planSplitSamples   : random part lengths (max 6 min), counted in SAMPLES,
+//      always adding up to exactly the master length.
+//   3. ffmpegExportPart   : each part is cut from the master by sample index
+//      (start_sample / end_sample) and encoded. Part N+1 starts on the exact
+//      sample where part N ends, so the parts join with no gap and no overlap.
+// ---------------------------------------------------------------------------
+
+const SPLIT_MAX_PART_SECONDS = 6 * 60;
+const SPLIT_MIN_PART_SECONDS = 30;
+
+function ffmpegRenderMaster(input, masterPath, options, sampleRate) {
+  return new Promise((resolve, reject) => {
+    const splitOnly = Boolean(options.splitOnly);
+    const effects = splitOnly
+      ? { filters: [], durationFactor: 1 }
+      : buildEffectFilters(options, sampleRate);
+
+    const filters = [
+      "asetpts=PTS-STARTPTS",
+      // resample to the target rate and fill any timestamp gap with silence so
+      // the sample count matches the real timeline
+      `aresample=${sampleRate}:async=1:first_pts=0`,
+      ...effects.filters
+    ];
+
+    const gain = splitOnly ? 0 : (Number(options.gain) || 0);
+    if (gain !== 0) filters.push(`volume=${gain}dB`);
+    // Boosting gain can push peaks past 0 dBFS, which clips (crackle) when
+    // encoded. Keep the ceiling just under full scale. Only when gain > 0.
+    if (gain > 0) filters.push("alimiter=limit=0.97:level=0");
+    filters.push("asetpts=N/SR/TB");
+
+    ffmpeg(input)
+      .audioFrequency(sampleRate)
+      .audioCodec("pcm_s24le")
+      .outputOptions(["-map 0:a:0", "-vn", "-sn", "-dn"])
+      .audioFilters(filters)
+      .output(masterPath)
+      .on("end", async () => {
+        try {
+          const seconds = await probeAudioDuration(masterPath);
+          resolve({
+            samples: Math.round(seconds * sampleRate),
+            seconds,
+            durationFactor: effects.durationFactor
+          });
+        } catch (error) {
+          reject(error);
+        }
+      })
+      .on("error", reject)
+      .run();
+  });
+}
+
+// Random part lengths in samples. Every part is <= maxSamples, the lengths add
+// up to EXACTLY totalSamples, and the last part is simply whatever is left.
+function planSplitSamples(totalSamples, partCount, maxSamples, minSamples, rng = Math.random) {
+  if (!Number.isInteger(totalSamples) || totalSamples <= 0) throw new Error("Invalid audio length");
+  if (!Number.isInteger(partCount) || partCount < 1) throw new Error("Invalid part count");
+  if (partCount * maxSamples < totalSamples) throw new Error("Too few parts for this audio length");
+
+  const minLen = Math.max(1, Math.min(minSamples, Math.floor(totalSamples / partCount / 2)));
+  const lengths = [];
+  let remaining = totalSamples;
+
+  for (let i = 0; i < partCount - 1; i++) {
+    const partsLeftAfter = partCount - i - 1;
+    // what this part may be so that the parts after it can still fit
+    const low = Math.max(minLen, remaining - partsLeftAfter * maxSamples);
+    const high = Math.min(maxSamples, remaining - partsLeftAfter * minLen);
+    const length = low >= high ? low : low + Math.floor(rng() * (high - low + 1));
+    lengths.push(length);
+    remaining -= length;
+  }
+  lengths.push(remaining);
+  return lengths;
+}
+
+function ffmpegExportPart(masterPath, output, startSample, sampleCount, options, sampleRate, fadeInSeconds, fadeOutSeconds) {
   return new Promise((resolve, reject) => {
     const format = (options.format || "mp3").toLowerCase();
-    const sampleRate = Math.max(8000, Math.min(192000, Number(options.sampleRate) || 48000));
     const codecs = {
       mp3: "libmp3lame",
       wav: options.wavBits === "16" ? "pcm_s16le" : "pcm_s24le",
@@ -715,110 +807,45 @@ function ffmpegExportSegment(input, output, start, duration, options) {
       ogg: "libvorbis",
       opus: "libopus"
     };
+    const expectedDuration = sampleCount / sampleRate;
 
-    const cmd = ffmpeg(input)
-      .audioFrequency(sampleRate)
-      .audioCodec(codecs[format] || "libmp3lame")
-      .outputOptions([
-        "-map 0:a:0",
-        "-vn",
-        "-sn",
-        "-dn",
-        "-avoid_negative_ts make_zero"
-      ])
-      .output(output);
-
-    // Normalize the input stream timeline BEFORE atrim. Some files (notably
-    // MP3/AAC remuxes) have a positive audio start_time; trimming at t=0 before
-    // removing that offset silently drops the leading audio. Then trim by
-    // decoded-sample timeline and reset timestamps for the exported segment.
     const filters = [
-      // First remove any non-zero stream start offset. Then reconcile timestamp
-      // gaps by inserting the missing samples before cutting. Without async=1,
-      // atrim counts wall-clock timestamps while the decoder may have fewer
-      // audio samples (for example 105.5s of samples in a 114.8s timeline),
-      // which silently shortens the exported part by the size of those gaps.
-      "asetpts=PTS-STARTPTS",
-      "aresample=async=1000:min_hard_comp=0.100:first_pts=0",
-      "asetpts=N/SR/TB",
-      `atrim=start=${Math.max(0, start).toFixed(6)}:duration=${duration.toFixed(6)}`,
+      `atrim=start_sample=${startSample}:end_sample=${startSample + sampleCount}`,
       "asetpts=N/SR/TB"
     ];
-
-    // Split Only exports the original segment. Split + Convert applies the
-    // same speed/pitch/gain chain as the main converter to each segment.
-    const splitOnly = Boolean(options.splitOnly);
-    const originalMode = Boolean(options.robloxMode);
-    const speed = originalMode
-      ? 1 / Math.max(0.05, Number(options.targetSpeed) || 1)
-      : Math.max(0.5, Math.min(3, Number(options.manualSpeed) || 1));
-    const pitch = originalMode ? Math.max(-12, Math.min(12, Number(options.pitch) || 0)) : 0;
-    const pitchRatio = Math.pow(2, pitch / 12);
-
-    if (!splitOnly && !originalMode) {
-      filters.push(
-        `asetrate=${Math.round(sampleRate * speed)}`,
-        `aresample=${sampleRate}:async=0`
-      );
-    } else if (!splitOnly && options.preservePitch) {
-      if (pitch !== 0) {
-        filters.push(
-          `asetrate=${Math.round(sampleRate * pitchRatio)}`,
-          `aresample=${sampleRate}:async=0`,
-          `atempo=${1 / pitchRatio}`
-        );
-      }
-      let remainingSpeed = speed;
-      while (remainingSpeed > 2) {
-        filters.push("atempo=2");
-        remainingSpeed /= 2;
-      }
-      while (remainingSpeed < 0.5) {
-        filters.push("atempo=0.5");
-        remainingSpeed /= 0.5;
-      }
-      filters.push(`atempo=${remainingSpeed}`);
-    } else if (!splitOnly) {
-      const combinedRate = speed * pitchRatio;
-      filters.push(
-        `asetrate=${Math.round(sampleRate * combinedRate)}`,
-        `aresample=${sampleRate}:async=0`
-      );
+    // Fade only at the very start / very end of the WHOLE audio (passed in by the
+    // caller), never at a boundary between two parts, so the joins stay seamless.
+    if (fadeInSeconds > 0.02) filters.push(`afade=t=in:st=0:d=${fadeInSeconds.toFixed(3)}`);
+    if (fadeOutSeconds > 0.02) {
+      filters.push(`afade=t=out:st=${Math.max(0, expectedDuration - fadeOutSeconds).toFixed(3)}:d=${fadeOutSeconds.toFixed(3)}`);
     }
 
-    const gain = splitOnly ? 0 : (Number(options.gain) || 0);
-    if (gain !== 0) filters.push(`volume=${gain}dB`);
+    const cmd = ffmpeg(masterPath)
+      .audioFrequency(sampleRate)
+      .audioCodec(codecs[format] || "libmp3lame")
+      .outputOptions(["-map 0:a:0", "-vn", "-sn", "-dn"])
+      .audioFilters(filters)
+      .output(output);
 
-    // Calculate fades from the actual post-speed duration, not the source
-    // segment duration. This prevents an early fade-to-silence on sped parts.
-    const durationFactor = splitOnly
-      ? 1
-      : (originalMode && !options.preservePitch ? speed * pitchRatio : speed);
-    const processedDuration = duration / Math.max(0.05, durationFactor);
-    const requestedFade = Number(options.fadeSeconds);
-    const fadeSeconds = Math.max(0, Math.min(
-      15,
-      Number.isFinite(requestedFade) ? requestedFade : 3,
-      processedDuration / 2
-    ));
-    if (fadeSeconds > 0.02) {
-      filters.push(`afade=t=in:st=0:d=${fadeSeconds.toFixed(3)}`);
-      filters.push(`afade=t=out:st=${Math.max(0, processedDuration - fadeSeconds).toFixed(3)}:d=${fadeSeconds.toFixed(3)}`);
+    if (format === "mp3") {
+      cmd.audioBitrate(Math.max(64, Math.min(320, Number(options.bitrate) || 320)));
+    } else if (format === "ogg") {
+      cmd.outputOptions(["-q:a 6"]);
     }
 
-    cmd.audioFilters(filters)
+    cmd
       .on("end", async () => {
         try {
-          // Confirm the encoded file contains a readable audio stream. Do not
-          // trust only the container's advertised duration.
           const outputDuration = await probeAudioDuration(output);
-          const tolerance = Math.max(1.25, processedDuration * 0.005);
-          if (outputDuration < processedDuration - tolerance) {
+          // Lossy codecs add/remove a few ms of padding, so allow a small window.
+          // Anything bigger means audio was really lost (or added).
+          const tolerance = 0.25;
+          if (Math.abs(outputDuration - expectedDuration) > tolerance) {
             return reject(new Error(
-              `Part output is shorter than expected (${outputDuration.toFixed(2)}s / ${processedDuration.toFixed(2)}s). Please retry.`
+              `Part output length is wrong (${outputDuration.toFixed(2)}s / ${expectedDuration.toFixed(2)}s). Please retry.`
             ));
           }
-          resolve({ duration: outputDuration, expectedDuration: processedDuration });
+          resolve({ duration: outputDuration, expectedDuration });
         } catch (error) {
           reject(error);
         }
@@ -938,8 +965,10 @@ app.post(
   upload.single("file"),
   async (req, res) => {
     const input = req.file?.path;
+    const masterPath = input ? input + ".master.wav" : null;
     const createdFiles = [];
     const createdPaths = [];
+    let splitManifest = null;
     if (!input) return res.status(400).json({ error: "Audio file missing" });
 
     try {
@@ -970,10 +999,14 @@ app.post(
         return res.status(400).json({ error: "Masukkan jumlah part antara 1 sampai 200." });
       }
       const duration = await probeAudioDuration(input);
-      const maxPartSeconds = 6 * 60;
-      const averagePartSeconds = duration / partCount;
-      if (averagePartSeconds > maxPartSeconds + 0.001) {
-        const minimumParts = Math.ceil(duration / maxPartSeconds);
+      const maxPartSeconds = SPLIT_MAX_PART_SECONDS;
+      const sampleRate = Math.max(8000, Math.min(192000, Number(options.sampleRate) || 48000));
+
+      // Quick pre-check using the estimated processed length (speed changes it).
+      const estimatedFactor = options.splitOnly ? 1 : buildEffectFilters(options, sampleRate).durationFactor;
+      const estimatedProcessed = duration / estimatedFactor;
+      if (estimatedProcessed / partCount > maxPartSeconds + 0.001) {
+        const minimumParts = Math.ceil(estimatedProcessed / maxPartSeconds);
         return res.status(400).json({
           error: `Jumlah part terlalu sedikit. Audio ini minimal membutuhkan ${minimumParts} part agar setiap part tidak lebih dari 6 menit.`,
           minimumParts,
@@ -984,37 +1017,82 @@ app.post(
       const originalBase = safeAudioBase(req.file.originalname);
       const requestedBase = String(options.baseName || originalBase).replace(/[\x00-\x1f<>:"/\\|?*]/g, " ").replace(/\s+/g, " ").trim().slice(0, 80);
       const base = requestedBase || originalBase;
-      const fadeSeconds = Math.max(0, Math.min(15, Number(options.fadeSeconds) || 3));
-      const nominalPartSeconds = duration / partCount;
-      for (let index = 0; index < partCount; index++) {
-        const start = index * nominalPartSeconds;
-        // Calculate the final segment from the exact remaining source duration
-        // to avoid dropping fractional seconds or the tail of the original file.
-        const segmentDuration = index === partCount - 1
-          ? Math.max(0, duration - start)
-          : nominalPartSeconds;
-        if (segmentDuration <= 0) continue;
+      const requestedFade = Number(options.fadeSeconds);
+      const fadeSeconds = Math.max(0, Math.min(15, Number.isFinite(requestedFade) ? requestedFade : 3));
+
+      // 1) process the WHOLE file once into a lossless master
+      const master = await ffmpegRenderMaster(input, masterPath, options, sampleRate);
+
+      // sanity check: the master must be about duration / speed long
+      const expectedMaster = duration / master.durationFactor;
+      if (Math.abs(master.seconds - expectedMaster) > Math.max(1, expectedMaster * 0.01)) {
+        throw new Error(`Master length mismatch (${master.seconds.toFixed(2)}s / ${expectedMaster.toFixed(2)}s). Please retry.`);
+      }
+
+      const maxSamples = Math.floor(maxPartSeconds * sampleRate);
+      if (Math.ceil(master.samples / maxSamples) > partCount) {
+        const minimumParts = Math.ceil(master.samples / maxSamples);
+        return res.status(400).json({
+          error: `Jumlah part terlalu sedikit. Audio ini minimal membutuhkan ${minimumParts} part agar setiap part tidak lebih dari 6 menit.`,
+          minimumParts,
+          duration
+        });
+      }
+
+      // 2) random lengths in samples, summing to exactly the master length
+      const lengths = planSplitSamples(
+        master.samples, partCount, maxSamples,
+        Math.floor(SPLIT_MIN_PART_SECONDS * sampleRate)
+      );
+
+      // 3) cut every part from the master by sample index, back to back
+      let cursor = 0;
+      const manifestParts = [];
+      for (let index = 0; index < lengths.length; index++) {
+        const sampleCount = lengths[index];
+        const startSample = cursor;
+        cursor += sampleCount;
+
+        const processedStart = startSample / sampleRate;
+        const processedLength = sampleCount / sampleRate;
         const downloadFilename = `${base} ${index + 1}.${format}`;
         const filename = makeStoredFilename(downloadFilename);
         const output = path.join(OUT, filename);
         createdPaths.push(output);
-        const encodedInfo = await ffmpegExportSegment(
-          input, output, start, segmentDuration,
-          { ...options, fadeSeconds, partIndex: index, partCount }
+
+        const fadeIn = index === 0 ? Math.min(fadeSeconds, processedLength / 2) : 0;
+        const fadeOut = index === lengths.length - 1 ? Math.min(fadeSeconds, processedLength / 2) : 0;
+
+        const encodedInfo = await ffmpegExportPart(
+          masterPath, output, startSample, sampleCount, options, sampleRate, fadeIn, fadeOut
         );
         if (user?.username) outputOwners.set(filename, user.username);
+
+        manifestParts.push({
+          part: index + 1,
+          file: downloadFilename,
+          startSample,
+          samples: sampleCount,
+          startSeconds: processedStart,
+          seconds: processedLength
+        });
         createdFiles.push({
           filename,
           downloadFilename,
           downloadUrl: "/api/download/" + encodeURIComponent(filename),
           previewUrl: "/api/preview/" + encodeURIComponent(filename),
           part: index + 1,
-          start,
-          duration: segmentDuration,
+          // shown in the UI as "Sumber mm:ss - mm:ss": position in the ORIGINAL file
+          start: processedStart * master.durationFactor,
+          duration: processedLength * master.durationFactor,
+          processedStart,
+          processedDuration: processedLength,
           outputDuration: encodedInfo.duration,
-          fadeSeconds
+          fadeSeconds: Math.max(fadeIn, fadeOut)
         });
       }
+
+      splitManifest = { sampleRate, totalSamples: master.samples, totalSeconds: master.seconds, parts: manifestParts };
 
       const { error } = await supabase.from("usage").insert({
         quota_key: quotaKey,
@@ -1029,13 +1107,15 @@ app.post(
         partCount: createdFiles.length,
         maxPartSeconds: 360,
         averagePartSeconds: duration / createdFiles.length,
+        manifest: splitManifest,
         appliedEffects: {
           speed: !options.splitOnly,
           pitch: !options.splitOnly,
           preservePitch: Boolean(options.preservePitch),
           gain: !options.splitOnly,
           fadeIn: fadeSeconds,
-          fadeOut: fadeSeconds
+          fadeOut: fadeSeconds,
+          fadeScope: "first-part-start-and-last-part-end"
         },
         trimApplied: false,
         files: createdFiles
@@ -1046,6 +1126,7 @@ app.post(
       return res.status(500).json({ error: error.message || "Audio split failed" });
     } finally {
       fs.rmSync(input, { force: true });
+      if (masterPath) fs.rmSync(masterPath, { force: true });
     }
   }
 );
